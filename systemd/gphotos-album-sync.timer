@@ -1,0 +1,10 @@
+[Unit]
+Description=Check a shared Google Photos album for new videos every hour
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

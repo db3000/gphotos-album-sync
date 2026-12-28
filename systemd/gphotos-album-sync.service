@@ -1,0 +1,15 @@
+[Unit]
+Description=Download new videos from a shared Google Photos album
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# The account that owns the video folder.
+User=CHANGEME
+# Without this, downloads are logged only once the whole sync has finished.
+Environment=PYTHONUNBUFFERED=1
+# Holds GPHOTOS_ALBUM_LINK=<share link>. Readable only by root, unlike this file, and read
+# by systemd itself, so the link stays out of the command line and the process list.
+EnvironmentFile=/etc/gphotos-album-sync.env
+ExecStart=/usr/local/bin/gphotos-album-sync "/path/to/videos"

@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Make each video an MP4 file with its index at the front.
+
+Usage: gphotos-album-sync --postprocess gphotos-mp4 SHARE_LINK DEST_DIR
+
+This is a post-processor for gphotos-album-sync, which runs it on every new
+video with a JSON record on stdin; see gphotos-album-sync --help for the
+record's format. It prints the record back on stdout.
+
+Players can start an MP4 file sooner when its index (the "moov" box) comes
+before the video data, and some TVs play HEVC only from an MP4 file, not a
+.mov. So a video that is already an MP4 file with its index at the front is
+passed on untouched. One whose only problem is its extension, such as an MP4
+file named .mov or .3gp, is hard-linked to a .mp4 name, which copies nothing,
+or copied where the filesystem has no hard links.
+Any other video is remuxed into a new MP4 file with ffmpeg, which copies the
+video and audio as they are and keeps the rotation, HDR and Dolby Vision
+information and the metadata. A stream that MP4 players can't be relied on
+to play is re-encoded, video to H.264 and audio to AAC, and subtitle and data
+streams are dropped.
+
+ffmpeg and ffprobe need to be on PATH.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+# Codecs that are copied into the MP4 file as they are; any other stream is re-encoded.
+COPY_VIDEO = {"h264", "hevc", "av1", "vp9"}
+COPY_AUDIO = {"aac", "mp3", "ac3", "eac3", "alac", "opus", "flac"}
+
+
+def log(message):
+    """Print a message on stderr, after the plugin's name.
+
+    Args:
+        message: The message.
+    """
+    print(f"gphotos-mp4: {message}", file=sys.stderr, flush=True)
+
+
+def probe(path):
+    """Read a file's format and streams with ffprobe.
+
+    Args:
+        path: The file to read.
+
+    Returns:
+        ffprobe's JSON output, decoded.
+
+    Raises:
+        SystemExit: If ffprobe can't read the file.
+    """
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            path,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode:
+        sys.exit(f"gphotos-mp4: ffprobe couldn't read {path}: {result.stderr.strip()}")
+    return json.loads(result.stdout)
+
+
+def index_first(path):
+    """Say whether an MP4 or QuickTime file's moov box comes before its mdat box.
+
+    Args:
+        path: The file to read.
+
+    Returns:
+        True if moov comes first, False if mdat does, or None if it finds
+        neither, which happens with a damaged file.
+    """
+    # Walk the top-level boxes: a 4-byte size and a 4-byte type, then the box's contents.
+    with open(path, "rb") as f:
+        while len(header := f.read(8)) == 8:
+            size, kind = struct.unpack(">I4s", header)
+            if kind in (b"moov", b"mdat"):
+                return kind == b"moov"
+            if size == 1:  # a 64-bit size follows the type
+                size = struct.unpack(">Q", f.read(8))[0] - 8
+            elif size == 0:  # the box runs to the end of the file
+                return None
+            if size < 8:
+                return None
+            f.seek(size - 8, os.SEEK_CUR)
+    return None
+
+
+def is_mp4(info):
+    """Say whether ffprobe found an MP4 file, as opposed to QuickTime, 3GP or another container.
+
+    Args:
+        info: ffprobe's output for the file, from probe.
+
+    Returns:
+        True for an MP4 file.
+    """
+    # ffprobe gives MP4, QuickTime and 3GP the same format name, so the major brand tells them apart.
+    if "mp4" not in info["format"]["format_name"].split(","):
+        return False
+    brand = info["format"].get("tags", {}).get("major_brand", "").strip()
+    return brand != "" and brand != "qt" and not brand.startswith("3g")
+
+
+def remux(src, out, video, audio):
+    """Write src to out as an MP4 file with the index at the front, re-encoding only what has to be.
+
+    Args:
+        src: The file to convert.
+        out: The MP4 file to write.
+        video: src's video streams, as ffprobe lists them, without cover art.
+        audio: src's audio streams, as ffprobe lists them.
+
+    Raises:
+        SystemExit: If ffmpeg fails. A partly written out is removed first.
+    """
+    # Copy every video and audio stream by default; the loops below override that per stream.
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        src,
+        "-map",
+        "0:V",
+        "-map",
+        "0:a?",
+        "-c",
+        "copy",
+    ]
+    for i, stream in enumerate(video):
+        if stream["codec_name"] not in COPY_VIDEO:
+            cmd += [
+                f"-c:v:{i}",
+                "libx264",
+                f"-crf:v:{i}",
+                "18",
+                f"-preset:v:{i}",
+                "slow",
+                f"-pix_fmt:v:{i}",
+                "yuv420p",
+            ]
+        elif stream["codec_name"] == "hevc":
+            # Apple players and some TVs play HEVC in MP4 only with this sample entry.
+            cmd += [f"-tag:v:{i}", "hvc1"]
+    for i, stream in enumerate(audio):
+        if stream["codec_name"] not in COPY_AUDIO:
+            cmd += [f"-c:a:{i}", "aac", f"-b:a:{i}", "192k"]
+    # use_metadata_tags keeps Apple's and Android's keys, such as the recording time with its
+    # time zone, but would also copy the old file's brands, which describe the old container.
+    # Without -strict unofficial, ffmpeg drops iPhone videos' Dolby Vision configuration.
+    cmd += [
+        "-map_metadata",
+        "0",
+        "-movflags",
+        "+faststart+use_metadata_tags",
+        "-metadata",
+        "major_brand=",
+        "-metadata",
+        "minor_version=",
+        "-metadata",
+        "compatible_brands=",
+        "-strict",
+        "unofficial",
+        "-f",
+        "mp4",
+        out,
+    ]
+    if subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL).returncode:
+        if os.path.exists(out):
+            os.unlink(out)
+        sys.exit(f"gphotos-mp4: ffmpeg couldn't convert {os.path.basename(src)}")
+
+
+def main():
+    """Make the video in the record on stdin an MP4 file, and print the record on stdout."""
+    # No options; parsing only gives --help.
+    argparse.ArgumentParser(
+        description=__doc__.split("\n\n", 2)[2],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    ).parse_args()
+    # Checked up front, for one clear line rather than a traceback from the first call.
+    missing = [tool for tool in ("ffprobe", "ffmpeg") if not shutil.which(tool)]
+    if missing:
+        sys.exit(
+            f"gphotos-mp4: {' and '.join(missing)} not found on PATH; install ffmpeg to use this plugin"
+        )
+    record = json.load(sys.stdin)
+    src = record["file"]
+    info = probe(src)
+    # Cover art shows up as a video stream; leave it out.
+    video = [
+        s
+        for s in info["streams"]
+        if s["codec_type"] == "video" and not s["disposition"].get("attached_pic")
+    ]
+    audio = [s for s in info["streams"] if s["codec_type"] == "audio"]
+    if not video:
+        sys.exit(f"gphotos-mp4: {os.path.basename(src)} has no video stream")
+    reencode = [s["codec_name"] for s in video if s["codec_name"] not in COPY_VIDEO] + [
+        s["codec_name"] for s in audio if s["codec_name"] not in COPY_AUDIO
+    ]
+    mp4 = is_mp4(info)
+    ready = mp4 and not reencode and index_first(src) is True
+    stem, ext = os.path.splitext(src)
+
+    # Already right: pass the record on untouched.
+    if ready and ext.lower() == ".mp4":
+        print(json.dumps(record))
+        return
+    # Never write over the input, which may already be named .mp4, or .MP4, which is the same
+    # file on a case-insensitive filesystem.
+    out = stem + ".mp4"
+    if out.lower() == src.lower():
+        out = stem + ".faststart.mp4"
+    if os.path.lexists(out):
+        os.unlink(out)
+    # Only the extension is wrong: a hard link, or a copy where links aren't supported.
+    if ready:
+        try:
+            os.link(src, out)
+        except OSError:
+            shutil.copy2(src, out)
+        log(f"{os.path.basename(src)} is already an MP4 file; gave it a .mp4 name")
+    else:
+        # Anything else is remuxed, then its length is checked against the input's.
+        start = time.monotonic()
+        remux(src, out, video, audio)
+        dropped = len(info["streams"]) - len(video) - len(audio)
+        done = []
+        if reencode:
+            done.append(f"re-encoded {', '.join(reencode)}")
+        if dropped:
+            done.append(f"dropped {dropped} other stream{'s' if dropped > 1 else ''}")
+        log(
+            f"remuxed {os.path.basename(src)} into MP4"
+            + "".join(f", {d}" for d in done)
+            + f" in {time.monotonic() - start:.1f} s"
+        )
+        before, after = (
+            float(info["format"].get("duration", 0)),
+            float(probe(out)["format"].get("duration", 0)),
+        )
+        if abs(before - after) > max(1.0, before * 0.01):
+            os.unlink(out)
+            sys.exit(
+                f"gphotos-mp4: the MP4 file is {after:.1f} s long, but {os.path.basename(src)} is {before:.1f} s"
+            )
+    # Point the record at the new file and give the destination the new extension.
+    record["file"] = out
+    record["destination"] = os.path.splitext(record["destination"])[0] + ".mp4"
+    print(json.dumps(record))
+
+
+if __name__ == "__main__":
+    main()

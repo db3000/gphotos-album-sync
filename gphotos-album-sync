@@ -1,0 +1,1004 @@
+#!/usr/bin/env python3
+"""Incrementally download the videos in a shared Google Photos album.
+
+Usage: gphotos-album-sync [--delete-removed] [--update-changed]
+                          [--postprocess CMD]... [--postprocess-timeout SECONDS]
+                          [--reprocess] [SHARE_LINK] DEST_DIR
+
+The album must have link sharing turned on; no Google login is needed.
+Anyone with the link can see the album, so it can be given in the
+GPHOTOS_ALBUM_LINK environment variable instead of on the command line,
+where other users of the machine can see it in the process list.
+Videos are saved at original quality, named after their Google Photos caption,
+or "YYYY-MM-DD HH.MM.SS" (local time where they were recorded) if they have
+none. Downloaded items are tracked in DEST_DIR/.gphotos-album-sync.json, so
+local files can be renamed or deleted without being fetched again. Items
+removed from the album, or whose caption changes later, are left alone unless
+--delete-removed or --update-changed is given.
+
+Post-processing: each --postprocess command is run on every new video before
+it is put in place, in the order given, to re-encode it, title it, sort it
+into a folder and so on. Videos are downloaded into a hidden folder,
+DEST_DIR/.gphotos-album-sync-staging, and each command gets a JSON record on
+stdin like this one:
+
+    {"file": "/.../.gphotos-album-sync-staging/AF1Qip.../original.mov",
+     "destination": "2021-01-14 18.23.21.mov",
+     "timestamp": "2021-01-14T18:23:21-05:00",
+     "library": "/path/to/DEST_DIR"}
+
+"file" is the video as it is now. "destination" is where it will be put,
+relative to DEST_DIR; it can include folders, separated by "/", and has to
+end in the same extension as "file". "timestamp" is when Google Photos says
+the video was recorded, in local time with the UTC offset; the time stored in
+the video file itself is often wrong. "library" is DEST_DIR, for looking at
+what is already there.
+
+A command prints the record on stdout, changed or not, and exits with status
+0; anything it logs goes to stderr. To change the video, it writes a new file
+in the folder that "file" is in and points "file" at it. It must not change
+or delete the file it was given, or write anywhere else, so a failed run can
+start again from the download. It can change "destination" and add fields of
+its own, and passes on fields it doesn't know unchanged. Commands are run
+directly, not through a shell, in the staging folder.
+
+Once every command has succeeded, the video is moved to its destination, with
+" (2)" and so on added if the name is taken, and given the recording time as
+its modification time. A video's Google Photos caption, if it has one, is
+used as its name in place of the one the commands chose, but their folder
+and extension are kept. If a command fails, the download is kept, and the
+commands are run on it again in the next run. --reprocess also runs the
+commands on videos that were downloaded earlier, except those that were
+already processed with exactly the same commands.
+
+This relies on Google Photos' undocumented web endpoints, so it may break
+if Google changes them.
+"""
+
+import argparse
+import datetime
+import fcntl
+import json
+import mimetypes
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+RPC_URL = "https://photos.google.com/_/PhotosUi/data/batchexecute"
+VIDEO_META_KEY = "76647426"  # present in an item's metadata only for videos
+LINK_ENV = (
+    "GPHOTOS_ALBUM_LINK"  # holds the share link when it isn't on the command line
+)
+STATE_NAME = ".gphotos-album-sync.json"
+# Hidden, so a media server never scans a half-written or unprocessed file, and inside DEST_DIR,
+# so a finished video is moved into place with a rename rather than a copy.
+STAGING_NAME = ".gphotos-album-sync-staging"
+# Names the finished download in a video's staging folder. Commands often name their output
+# after their input ("original.mp4" beside "original.mov"), so the name itself can't say which
+# file is the download.
+DOWNLOAD_MARKER = ".download"
+MAX_NAME_BYTES = (
+    200  # leaves room for " (N)" and the extension within the 255-byte limit
+)
+
+
+def fetch(url, data=None, headers=None):
+    """Open a URL with a browser User-Agent and a 60-second timeout.
+
+    Args:
+        url: The URL to open.
+        data: The request body as bytes, which makes the request a POST, or None.
+        headers: Extra request headers, or None.
+
+    Returns:
+        The open response, for use in a `with` statement.
+    """
+    req = urllib.request.Request(
+        url, data=data, headers={"User-Agent": UA, **(headers or {})}
+    )
+    return urllib.request.urlopen(req, timeout=60)
+
+
+def rpc(rpcid, params):
+    """Call one of the Photos web app's RPCs.
+
+    Args:
+        rpcid: The RPC's id, such as "snAcKc".
+        params: The RPC's parameters, as a JSON-serializable list.
+
+    Returns:
+        The RPC's decoded result, or None if the response holds none.
+    """
+    body = urllib.parse.urlencode(
+        {"f.req": json.dumps([[[rpcid, json.dumps(params), None, "generic"]]])}
+    )
+    with fetch(
+        RPC_URL,
+        body.encode(),
+        {"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
+    ) as r:
+        text = r.read().decode()
+    # Response is several JSON chunks; the result is in this RPC's "wrb.fr" entry, itself JSON-encoded.
+    for line in text.splitlines():
+        if line.startswith("[["):
+            for entry in json.loads(line):
+                if entry[:2] == ["wrb.fr", rpcid] and entry[2]:
+                    return json.loads(entry[2])
+    return None
+
+
+def resolve_album(link):
+    """Follow a share link to the album it points to.
+
+    Args:
+        link: The album's share link, such as https://photos.app.goo.gl/....
+
+    Returns:
+        A tuple (album_id, auth_key).
+
+    Raises:
+        SystemExit: If the link doesn't lead to a shared album.
+    """
+    with fetch(link) as r:
+        final = r.geturl()
+    m = re.search(r"/share/([^/?]+)", final)
+    key = urllib.parse.parse_qs(urllib.parse.urlparse(final).query).get("key")
+    if not m or not key:
+        # Query and fragment left out of the message: they can hold the album's key.
+        shown = urllib.parse.urlparse(final)._replace(query="", fragment="").geturl()
+        sys.exit(f"Not a shared album link (resolved to {shown})")
+    return m.group(1), key[0]
+
+
+def list_items(album_id, key):
+    """Yield every media item in the album, following pagination.
+
+    Args:
+        album_id: The album's id, from resolve_album.
+        key: The album's auth key, from resolve_album.
+
+    Yields:
+        Each item, as the raw list the album listing returns.
+
+    Raises:
+        SystemExit: If Google Photos doesn't return a usable page.
+    """
+    token = None
+    while True:
+        page = rpc("snAcKc", [album_id, token, None, key])
+        if page is None:
+            sys.exit(
+                "Unexpected response from Google Photos; the album may be unshared or the format changed"
+            )
+        # page[1] holds this page's items, page[2] the token for the next page.
+        yield from page[1] or []
+        token = page[2]
+        if not token:
+            return
+
+
+def get_caption(album_id, key, media_key):
+    """Look up an item's caption, which the album listing omits.
+
+    Args:
+        album_id: The album's id, from resolve_album.
+        key: The album's auth key, from resolve_album.
+        media_key: The item's media key.
+
+    Returns:
+        The caption, or "" if the item has none.
+
+    Raises:
+        RuntimeError: If the caption isn't where it's expected in the item details.
+    """
+    details = rpc("VrseUb", [media_key, None, key, None, album_id])
+    # Fail loudly rather than treat a format change as "no caption", which would rename files.
+    try:
+        return details[4]["11"]
+    except (TypeError, IndexError, KeyError):
+        raise RuntimeError(
+            "couldn't find the caption in the item details; the format may have changed"
+        )
+
+
+def video_info(item):
+    """Pick out the fields this script uses from an album item.
+
+    Args:
+        item: One item from list_items.
+
+    Returns:
+        A tuple (media_key, base_url, taken_ms, tz_offset_ms) for a video, or
+        None for a photo.
+
+    Raises:
+        TypeError: If a field is missing or of the wrong type.
+    """
+    # The first dict in the item is its metadata; only a video has VIDEO_META_KEY in it.
+    meta = next((x for x in item if isinstance(x, dict)), {})
+    if VIDEO_META_KEY not in meta:
+        return None
+    media_key, base_url, taken_ms, tz_ms = item[0], item[1][0], item[2], item[4] or 0
+    # Checked here, where a bad item is skipped, since the caller uses them outside its per-video try.
+    if not (
+        isinstance(media_key, str)
+        and isinstance(base_url, str)
+        and isinstance(taken_ms, (int, float))
+        and isinstance(tz_ms, (int, float))
+    ):
+        raise TypeError("video item has an id, URL or time of an unexpected type")
+    return media_key, base_url, taken_ms, tz_ms
+
+
+def date_stem(taken_ms, tz_ms):
+    """Format a recording time as a file name stem, "YYYY-MM-DD HH.MM.SS" in local time.
+
+    Args:
+        taken_ms: The recording time, in milliseconds since the epoch.
+        tz_ms: The offset from UTC where the video was recorded, in milliseconds.
+
+    Returns:
+        The stem.
+    """
+    # Shifted by the offset and then formatted as UTC, which gives the local wall-clock time.
+    return datetime.datetime.fromtimestamp(
+        (taken_ms + tz_ms) / 1000, datetime.timezone.utc
+    ).strftime("%Y-%m-%d %H.%M.%S")
+
+
+def local_time(taken_ms, tz_ms):
+    """Format a recording time in ISO 8601, in local time with the UTC offset.
+
+    Args:
+        taken_ms: The recording time, in milliseconds since the epoch.
+        tz_ms: The offset from UTC where the video was recorded, in milliseconds.
+
+    Returns:
+        A string such as "2021-01-14T18:23:21-05:00".
+    """
+    tz = datetime.timezone(datetime.timedelta(milliseconds=tz_ms))
+    return datetime.datetime.fromtimestamp(taken_ms / 1000, tz).isoformat(
+        timespec="seconds"
+    )
+
+
+def caption_stem(caption):
+    """Turn a caption into a safe file name stem.
+
+    Args:
+        caption: A Google Photos caption, or one part of a --postprocess destination.
+
+    Returns:
+        The stem, at most MAX_NAME_BYTES bytes long in UTF-8, or "" if nothing
+        usable is left.
+    """
+    # Drop characters Linux or Windows (over SMB) can't use, collapse whitespace and newlines,
+    # and strip leading dots (which would hide the file) and trailing dots (which Windows drops).
+    name = " ".join(re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', " ", caption).split()).strip(
+        ". "
+    )
+    # Cut to the byte limit; "ignore" drops a character split by the cut.
+    return name.encode()[:MAX_NAME_BYTES].decode("utf-8", "ignore").strip(". ")
+
+
+def unique_path(folder, stem, ext, current=None):
+    """Find the first free name for a file in a folder.
+
+    The names tried are "stem.ext", then "stem (2).ext", "stem (3).ext" and so on.
+
+    Args:
+        folder: The folder to look in.
+        stem: The name without its extension.
+        ext: The extension, with its dot.
+        current: The path of the file being renamed or replaced, if any. A
+            name taken by this file counts as free.
+
+    Returns:
+        The full path of the first free name.
+    """
+    path = os.path.join(folder, stem + ext)
+    n = 2
+    while os.path.exists(path) and path != current:
+        path = os.path.join(folder, f"{stem} ({n}){ext}")
+        n += 1
+    return path
+
+
+def reset_stage(stage):
+    """Empty a video's staging folder, except for a finished download.
+
+    The folder is made if it doesn't exist yet.
+
+    Args:
+        stage: The video's staging folder.
+
+    Returns:
+        The path of the finished download, or None if there isn't one.
+    """
+    os.makedirs(stage, exist_ok=True)
+    # The marker, if any, names the finished download.
+    try:
+        with open(os.path.join(stage, DOWNLOAD_MARKER)) as f:
+            name = f.read()
+    except FileNotFoundError:
+        name = None
+    # Everything else is a partial download or output of an earlier failed run.
+    for entry in os.scandir(stage):
+        if entry.name in (name, DOWNLOAD_MARKER):
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.unlink(entry.path)
+    original = name and os.path.join(stage, name)
+    return original if original and os.path.isfile(original) else None
+
+
+def download(base_url, stage, mtime):
+    """Download a video into its staging folder.
+
+    The file is written under a ".part" name and renamed once it is complete.
+    Then the marker file records it as the finished download.
+
+    Args:
+        base_url: The video's base URL, from the album listing.
+        stage: The video's staging folder.
+        mtime: The modification time to give the file, in seconds since the epoch.
+
+    Returns:
+        The path of the downloaded file.
+
+    Raises:
+        RuntimeError: If the response isn't a video, or its size doesn't match
+            its Content-Length.
+    """
+    with fetch(base_url + "=dv") as r:  # =dv returns the original video file
+        ctype = r.headers.get_content_type()
+        if not ctype.startswith("video/"):
+            raise RuntimeError(f"expected a video, got {ctype}")
+        # Extension from the server's file name, else from the content type, else .mp4. Python's
+        # built-in table only, so the result doesn't depend on the machine's mime.types.
+        ext = (
+            os.path.splitext(r.headers.get_filename() or "")[1].lower()
+            or mimetypes.MimeTypes().guess_extension(ctype)
+            or ".mp4"
+        )
+        path = os.path.join(stage, "original" + ext)
+        tmp = path + ".part"
+        # Any failure, Ctrl-C included, removes the partial file.
+        try:
+            with open(tmp, "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+            expected = r.headers.get("Content-Length")
+            if expected and os.path.getsize(tmp) != int(expected):
+                raise RuntimeError(
+                    f"incomplete download ({os.path.getsize(tmp)} of {expected} bytes)"
+                )
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+    # The first command sees the recording time here too, though later ones may not.
+    os.utime(tmp, (mtime, mtime))
+    os.replace(tmp, path)
+    # Marker last, so that only a complete download is ever used again.
+    with open(os.path.join(stage, DOWNLOAD_MARKER), "w") as f:
+        f.write(os.path.basename(path))
+    return path
+
+
+def check_record(record, stage):
+    """Check a record printed by a --postprocess command, and clean up its destination.
+
+    Args:
+        record: The record the command printed, decoded from JSON.
+        stage: The video's staging folder.
+
+    Returns:
+        The record with "file" made absolute and each part of "destination"
+        made safe to use as a file name, the same way captions are.
+
+    Raises:
+        ValueError: If the record has no usable file or destination.
+    """
+    if not isinstance(record, dict):
+        raise ValueError("record isn't a JSON object")  # noqa: TRY004
+    file, destination = record.get("file"), record.get("destination")
+    if not isinstance(file, str) or not isinstance(destination, str):
+        raise ValueError('"file" and "destination" must be strings')  # noqa: TRY004
+    # "file" has to be an existing file inside the staging folder, with symlinks resolved.
+    file = os.path.join(stage, file)
+    real_stage = os.path.realpath(stage)
+    if os.path.commonpath([os.path.realpath(file), real_stage]) != real_stage:
+        raise ValueError(f'"file" {file} is outside the staging folder {stage}')
+    if not os.path.isfile(file):
+        raise ValueError(f'"file" {file} does not exist')
+    # "destination" has to keep the extension of "file".
+    file_ext = os.path.splitext(file)[1]
+    *folders, name = destination.split("/")
+    stem, ext = os.path.splitext(name)
+    if not ext or ext.lower() != file_ext.lower():
+        raise ValueError(
+            f'"destination" {destination!r} must end in the extension of "file", {file_ext!r}'
+        )
+    # Cleaning turns "..", "." and the empty part before a leading "/" into "", which is refused.
+    parts = [caption_stem(p) for p in folders + [stem]]
+    if not all(parts):
+        raise ValueError(f'"destination" {destination!r} has an empty or unusable part')
+    return {**record, "file": file, "destination": "/".join(parts) + ext}
+
+
+def run_step(argv, record, stage, timeout):
+    """Run one --postprocess command on a record.
+
+    Args:
+        argv: The command and its arguments.
+        record: The record to give the command on stdin.
+        stage: The video's staging folder, where the command is run.
+        timeout: The number of seconds after which the command is stopped, or
+            None for no limit.
+
+    Returns:
+        The record the command printed, checked by check_record.
+
+    Raises:
+        RuntimeError: If the command runs too long, exits with a nonzero status
+            or prints an unusable record.
+    """
+    name = f"'{shlex.join(argv)}'"
+    # A session of its own, so that stopping it also stops whatever it started, such as ffmpeg.
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        cwd=stage,
+        encoding="utf-8",
+        start_new_session=True,
+    )
+    try:
+        out, _ = proc.communicate(json.dumps(record), timeout=timeout)
+    except BaseException as e:
+        # Timeout, Ctrl-C or anything else: stop the whole process group before passing it on.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        if isinstance(e, subprocess.TimeoutExpired):
+            raise RuntimeError(
+                f"{name} ran for longer than {timeout:g} seconds and was stopped"
+            ) from None  # noqa: TRY004
+        raise
+    if proc.returncode:
+        raise RuntimeError(f"{name} exited with status {proc.returncode}")
+    try:
+        return check_record(json.loads(out), stage)
+    except ValueError as e:  # json.JSONDecodeError is a ValueError too
+        raise RuntimeError(f"{name} printed an unusable record: {e}") from None
+
+
+def run_chain(chain, timeout, stage, file, destination, timestamp, library):
+    """Run every --postprocess command in turn on a staged video.
+
+    Args:
+        chain: The commands, each as a list of arguments.
+        timeout: The number of seconds after which a command is stopped, or
+            None for no limit.
+        stage: The video's staging folder.
+        file: The path of the video to start from.
+        destination: Where the video is to be put, relative to DEST_DIR.
+        timestamp: The recording time, as local_time gives it.
+        library: The absolute path of DEST_DIR.
+
+    Returns:
+        A tuple (file, destination) from the last command's record, or the
+        starting ones if chain is empty.
+    """
+    # Absolute, because the commands run in the staging folder and DEST_DIR may be a relative path.
+    stage = os.path.abspath(stage)
+    record = {
+        "file": os.path.abspath(file),
+        "destination": destination,
+        "timestamp": timestamp,
+        "library": library,
+    }
+    # Each command's output record is the next one's input.
+    for argv in chain:
+        record = run_step(argv, record, stage, timeout)
+    return record["file"], record["destination"]
+
+
+def with_name(destination, stem):
+    """Replace the name in a destination, keeping its folder and extension.
+
+    Args:
+        destination: A path relative to DEST_DIR.
+        stem: The new name, without an extension.
+
+    Returns:
+        The destination with stem as its name.
+    """
+    folder, name = os.path.split(destination)
+    return os.path.join(folder, stem + os.path.splitext(name)[1])
+
+
+def place(dest, file, destination, mtime, current=None):
+    """Move a finished video to its destination under dest.
+
+    A name that is taken gets " (2)" and so on added, unless it is taken by
+    `current`, the file being replaced.
+
+    Args:
+        dest: DEST_DIR.
+        file: The path of the finished video in the staging folder.
+        destination: Where to put the video, relative to dest.
+        mtime: The modification time to give the video, in seconds since the epoch.
+        current: The path of the file being replaced, if any.
+
+    Returns:
+        The video's new path.
+    """
+    folder, name = os.path.split(os.path.join(dest, destination))
+    os.makedirs(folder, exist_ok=True)
+    path = unique_path(folder, *os.path.splitext(name), current=current)
+    os.utime(file, (mtime, mtime))
+    os.replace(file, path)
+    return path
+
+
+def add_video(dest, stage, base_url, stem, captioned, taken_ms, tz_ms, chain, timeout):
+    """Download a new video, run the --postprocess commands on it and put it in place.
+
+    A download left in the staging folder by an earlier run that failed is used
+    again.
+
+    Args:
+        dest: DEST_DIR.
+        stage: The video's staging folder.
+        base_url: The video's base URL, from the album listing.
+        stem: The name to give the video, from its caption or recording time.
+        captioned: Whether stem came from a caption. If so, it replaces the
+            name the commands chose.
+        taken_ms: The recording time, in milliseconds since the epoch.
+        tz_ms: The offset from UTC where the video was recorded, in milliseconds.
+        chain: The --postprocess commands, each as a list of arguments.
+        timeout: The number of seconds after which a command is stopped, or
+            None for no limit.
+
+    Returns:
+        The video's final path.
+    """
+    mtime = taken_ms / 1000
+    original = reset_stage(stage) or download(base_url, stage, mtime)
+    file, destination = run_chain(
+        chain,
+        timeout,
+        stage,
+        original,
+        stem + os.path.splitext(original)[1],
+        local_time(taken_ms, tz_ms),
+        os.path.abspath(dest),
+    )
+    # A caption wins over the commands' name; their folder and extension are kept.
+    if captioned:
+        destination = with_name(destination, stem)
+    return place(dest, file, destination, mtime)
+
+
+def reprocess(dest, stage, filename, stem, captioned, taken_ms, tz_ms, chain, timeout):
+    """Run the --postprocess commands on a video that was downloaded earlier.
+
+    The video stays where it is until the commands have all succeeded.
+
+    Args:
+        dest: DEST_DIR.
+        stage: The video's staging folder.
+        filename: The video's path relative to dest, from the state file.
+        stem: The video's name, from its caption or recording time.
+        captioned: Whether stem came from a caption. If so, it replaces the
+            name the commands chose.
+        taken_ms: The recording time, in milliseconds since the epoch.
+        tz_ms: The offset from UTC where the video was recorded, in milliseconds.
+        chain: The --postprocess commands, each as a list of arguments.
+        timeout: The number of seconds after which a command is stopped, or
+            None for no limit.
+
+    Returns:
+        The video's new path, or None if the file is gone.
+    """
+    old = os.path.join(dest, filename)
+    # Leave files that have been renamed or deleted by hand alone.
+    if not os.path.isfile(old):
+        return None
+    # Start from an empty staging folder.
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(stage)
+    # A hard link costs no space, and the commands may not change the file they are given.
+    # A copy where the filesystem has no hard links.
+    original = os.path.join(stage, "original" + os.path.splitext(old)[1])
+    try:
+        os.link(old, original)
+    except OSError:
+        shutil.copy2(old, original)
+    file, destination = run_chain(
+        chain,
+        timeout,
+        stage,
+        original,
+        filename,
+        local_time(taken_ms, tz_ms),
+        os.path.abspath(dest),
+    )
+    if captioned:
+        destination = with_name(destination, stem)
+    path = place(dest, file, destination, taken_ms / 1000, current=old)
+    # Put under a new name, such as a new extension: the old file is now a leftover.
+    if path != old:
+        os.unlink(old)
+    return path
+
+
+def rename(dest, filename, stem):
+    """Rename a downloaded video to a new stem, in the folder it is in.
+
+    Args:
+        dest: DEST_DIR.
+        filename: The video's path relative to dest, from the state file.
+        stem: The new name, without an extension.
+
+    Returns:
+        The video's new path, or None if the file is gone.
+    """
+    old = os.path.join(dest, filename)
+    # Leave files that have been renamed or deleted by hand alone.
+    if not os.path.exists(old):
+        return None
+    # Stay in the video's folder, which a --postprocess command may have chosen.
+    new = unique_path(
+        os.path.dirname(old), stem, os.path.splitext(filename)[1], current=old
+    )
+    if new != old:
+        os.rename(old, new)
+    return new
+
+
+def delete_removed(dest, state, album_keys):
+    """Delete downloaded videos that are no longer in the album, and forget them.
+
+    Args:
+        dest: DEST_DIR.
+        state: The sync state, changed in place.
+        album_keys: The media keys of every item now in the album.
+
+    Returns:
+        True if state changed.
+    """
+    removed = [k for k in state["downloaded"] if k not in album_keys]
+    if not removed:
+        return False
+    # An empty listing more likely means something broke than that the album was emptied.
+    if not album_keys:
+        print("Album came back empty; not deleting anything", file=sys.stderr)
+        return False
+    for media_key in removed:
+        # Only touch files this script downloaded; one renamed since is no longer at this path.
+        path = os.path.join(dest, state["downloaded"].pop(media_key)["file"])
+        if os.path.exists(path):
+            os.unlink(path)
+            print(f"Deleted {path}")
+            remove_empty_folders(dest, os.path.dirname(path))
+    return True
+
+
+def remove_empty_folders(dest, folder):
+    """Remove a folder and its parents while they are empty, stopping at dest.
+
+    This tidies up after deleting a video that a --postprocess command put in a
+    folder of its own.
+
+    Args:
+        dest: DEST_DIR, which is never removed.
+        folder: The folder the deleted video was in.
+    """
+    top = os.path.abspath(dest)
+    folder = os.path.abspath(folder)
+    while folder != top and os.path.commonpath([folder, top]) == top:
+        try:
+            os.rmdir(folder)
+        except OSError:  # not empty, or can't be removed
+            return
+        folder = os.path.dirname(folder)
+
+
+def clean_staging(dest, state, album_keys):
+    """Delete staging folders of videos that are finished, or that have left the album.
+
+    The staging folder itself is removed too once it is empty.
+
+    Args:
+        dest: DEST_DIR.
+        state: The sync state.
+        album_keys: The media keys of every item now in the album.
+    """
+    root = os.path.join(dest, STAGING_NAME)
+    if not os.path.isdir(root):
+        return
+    for media_key in os.listdir(root):
+        # As in delete_removed, an empty listing isn't trusted.
+        if media_key in state["downloaded"] or (
+            album_keys and media_key not in album_keys
+        ):
+            shutil.rmtree(os.path.join(root, media_key), ignore_errors=True)
+    try:
+        os.rmdir(root)
+    except OSError:  # not empty: a video is waiting to be tried again
+        pass
+
+
+def load_state(state_path):
+    """Load the sync state.
+
+    Args:
+        state_path: The path of the state file.
+
+    Returns:
+        The state, as {"downloaded": {media_key: entry}}. It is empty if there
+        is no state file yet.
+
+    Raises:
+        SystemExit: If the state file isn't valid JSON.
+    """
+    if not os.path.exists(state_path):
+        return {"downloaded": {}}
+    with open(state_path) as f:
+        try:
+            state = json.load(f)
+        except json.JSONDecodeError as e:
+            # Not deleted automatically: without it, every video would be downloaded again.
+            sys.exit(
+                f"Can't read {state_path} ({e}). Fix it, or remove it to download every video again."
+            )
+    return state
+
+
+def save_state(state_path, state):
+    """Write the sync state, through a temporary file so that it is never half written.
+
+    The file and its folder are synced to disk, so that the new state survives
+    a power failure.
+
+    Args:
+        state_path: The path of the state file.
+        state: The state to write.
+    """
+    tmp = state_path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=1, sort_keys=True)
+        # Data on disk before the rename, or a crash can leave an empty file under the real name.
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, state_path)
+    # And the rename itself on disk.
+    dir_fd = os.open(os.path.dirname(state_path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def main():
+    """Run one sync from the command line.
+
+    Returns:
+        The exit status: 0 if every video synced or another sync is already
+        running, 1 if any video or album item failed or Google Photos couldn't
+        be reached.
+    """
+    ap = argparse.ArgumentParser(
+        description=__doc__.split("\n\n")[0],
+        epilog=__doc__[__doc__.index("Post-processing:") :],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    # Optional before a required positional: with one argument, argparse gives it to dest.
+    ap.add_argument(
+        "link",
+        nargs="?",
+        help=f"shared album link, e.g. https://photos.app.goo.gl/...; if left out, it is read from "
+        f"the {LINK_ENV} environment variable, which keeps it out of the process list",
+    )
+    ap.add_argument("dest", help="directory to download videos into")
+    ap.add_argument(
+        "--delete-removed",
+        action="store_true",
+        help="delete previously downloaded videos that have been removed from the album",
+    )
+    ap.add_argument(
+        "--update-changed",
+        action="store_true",
+        help="rename previously downloaded videos whose caption has changed",
+    )
+    ap.add_argument(
+        "--postprocess",
+        metavar="CMD",
+        action="append",
+        default=[],
+        help="run CMD on each new video before it is put in place; give it more than once "
+        "to run several commands in turn (see below)",
+    )
+    ap.add_argument(
+        "--postprocess-timeout",
+        metavar="SECONDS",
+        type=float,
+        help="stop a --postprocess command that runs for longer than this, and count it as failed",
+    )
+    ap.add_argument(
+        "--reprocess",
+        action="store_true",
+        help="also run the --postprocess commands on videos downloaded before, unless they "
+        "were already processed with the same commands",
+    )
+    args = ap.parse_args()
+    link = args.link or os.environ.get(LINK_ENV)
+    if not link:
+        ap.error(f"give the share link, or set {LINK_ENV}")
+    chain = [shlex.split(cmd) for cmd in args.postprocess]
+    if not all(chain):
+        ap.error("--postprocess needs a command")
+    if args.reprocess and not chain:
+        ap.error("--reprocess needs --postprocess")
+    if args.postprocess_timeout is not None and args.postprocess_timeout <= 0:
+        ap.error("--postprocess-timeout must be more than 0")
+
+    os.makedirs(args.dest, exist_ok=True)
+    # Lock the directory so overlapping runs (e.g. from cron) don't fetch the same video twice.
+    lock_fd = os.open(args.dest, os.O_RDONLY)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Another sync into this directory is already running", file=sys.stderr)
+        return 0
+
+    state_path = os.path.join(args.dest, STATE_NAME)
+    state = load_state(state_path)
+
+    # Network trouble or a changed response format before anything is synced: one line, not a traceback.
+    try:
+        album_id, key = resolve_album(link)
+        # Fetch the full listing up front so deletions are never based on a partial one.
+        items = list(list_items(album_id, key))
+    except (
+        OSError,
+        ValueError,
+    ) as e:  # URLError and timeouts are OSErrors; JSONDecodeError is a ValueError
+        print(f"Couldn't read the album from Google Photos: {e}", file=sys.stderr)
+        return 1
+    failures = 0
+    album_keys = set()
+    unreadable = 0
+    # Per video: download it if it's new, else rename or reprocess it as the options ask.
+    # A failure is logged and counted, and the run goes on with the next video.
+    for item in items:
+        # An item in an unexpected shape is skipped, not allowed to stop the whole sync.
+        try:
+            album_keys.add(item[0])
+            info = video_info(item)
+            # A recording time out of range fails here too, rather than stopping the run.
+            fallback = info and date_stem(info[2], info[3])
+        except (
+            TypeError,
+            IndexError,
+            KeyError,
+            ValueError,
+            OverflowError,
+            OSError,
+        ) as e:
+            print(
+                f"Skipped an album item in an unexpected format ({e!r})",
+                file=sys.stderr,
+            )
+            unreadable += 1
+            failures += 1
+            continue
+        if not info:
+            continue
+        media_key, base_url, taken_ms, tz_ms = info
+        entry = state["downloaded"].get(media_key)
+        redo = (
+            entry is not None
+            and args.reprocess
+            and entry.get("postprocess") != args.postprocess
+        )
+        # Captions cost a request per video, so only look them up when they're needed.
+        if entry and not args.update_changed and not redo:
+            continue
+        stage = os.path.join(args.dest, STAGING_NAME, media_key)
+        try:
+            # New video: name it, download and process it, and record it.
+            if entry is None:
+                stem = caption_stem(get_caption(album_id, key, media_key)) or fallback
+                path = add_video(
+                    args.dest,
+                    stage,
+                    base_url,
+                    stem,
+                    stem != fallback,
+                    taken_ms,
+                    tz_ms,
+                    chain,
+                    args.postprocess_timeout,
+                )
+                entry = state["downloaded"][media_key] = {
+                    "file": os.path.relpath(path, args.dest),
+                    "stem": stem,
+                }
+                if chain:
+                    entry["postprocess"] = args.postprocess
+                save_state(state_path, state)
+                shutil.rmtree(stage, ignore_errors=True)
+                print(f"Downloaded {path}")
+                continue
+            # Known video whose caption may have changed: rename it in place.
+            if args.update_changed:
+                stem = caption_stem(get_caption(album_id, key, media_key)) or fallback
+                if stem != entry["stem"]:
+                    path = rename(args.dest, entry["file"], stem)
+                    if path is None:
+                        continue
+                    filename = os.path.relpath(path, args.dest)
+                    if filename != entry["file"]:
+                        print(f"Renamed {entry['file']} -> {filename}")
+                    entry.update(file=filename, stem=stem)
+                    save_state(state_path, state)
+            # Known video last processed with other commands: run the current ones on it.
+            if redo:
+                try:
+                    path = reprocess(
+                        args.dest,
+                        stage,
+                        entry["file"],
+                        entry["stem"],
+                        entry["stem"] != fallback,
+                        taken_ms,
+                        tz_ms,
+                        chain,
+                        args.postprocess_timeout,
+                    )
+                finally:
+                    shutil.rmtree(stage, ignore_errors=True)
+                if path is None:
+                    continue
+                filename = os.path.relpath(path, args.dest)
+                print(f"Reprocessed {entry['file']} -> {filename}")
+                entry.update(file=filename, postprocess=args.postprocess)
+                save_state(state_path, state)
+        except Exception as e:  # noqa: BLE001
+            print(
+                f"Failed to sync {entry['file'] if entry else fallback}: {e}",
+                file=sys.stderr,
+            )
+            failures += 1
+
+    # Album-wide cleanup, once every video has been tried.
+    if args.delete_removed:
+        # A video whose item couldn't be read would look removed, so nothing is deleted this run.
+        if unreadable:
+            print(
+                "Some album items couldn't be read; not deleting anything",
+                file=sys.stderr,
+            )
+        elif delete_removed(args.dest, state, album_keys):
+            save_state(state_path, state)
+    # Likewise, an empty set keeps the staging folders of videos that aren't finished.
+    clean_staging(args.dest, state, set() if unreadable else album_keys)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
